@@ -253,6 +253,8 @@ async function withPrevouts(tx: Transaction): Promise<void> {
   }
 }
 
+const isTaprootAddress = (address: string) => /^(bc1p|tb1p|bcrt1p)/i.test(address);
+
 /** Sign every input as `address` through the PSBT path, then finalize and extract the raw transaction. */
 async function signViaPsbt(signer: ComposeSigner, address: string, unsigned: Unsigned): Promise<string> {
   if (!signer.signPsbt)
@@ -264,10 +266,11 @@ async function signViaPsbt(signer: ComposeSigner, address: string, unsigned: Uns
   if (signer.address !== address)
     throw new WalletSdkError("invalid_argument", "Wallet address changed before PSBT signing");
   const indices = Array.from({ length: tx.inputsLength }, (_, index) => index);
+  const defaultSighash = isTaprootAddress(address) ? 0x00 : 0x01;
   const signed = await signer.signPsbt(
     hexCodec.encode(tx.toPSBT()),
     { [address]: indices },
-    indices.map(() => 0x01),
+    indices.map((index) => tx.getInput(index).sighashType ?? defaultSighash),
   );
   const result = readPsbt(signed);
   assertSameTransaction(tx, result);

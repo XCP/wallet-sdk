@@ -151,6 +151,8 @@ export {
 export type {
   ConnectionProof,
   ConnectResult,
+  PsbtDeclaredFee,
+  PsbtDeclaredFeeKind,
   SignPsbtParams,
   SignPsbtRequest,
   SignPsbtsRequest,

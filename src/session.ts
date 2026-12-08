@@ -182,6 +182,7 @@ export class WalletSession {
   private readonly options: WalletSessionOptions;
   private readonly discovery: WalletDiscovery | null;
   private wallet: XcpWallet | null = null;
+  private walletListening = false;
   private descriptor: WalletDescriptor | null = null;
   private started = false;
   private stopped = false;
@@ -275,6 +276,11 @@ export class WalletSession {
     this.started = true;
     this.stopped = false;
 
+    if (this.wallet) {
+      this.attachWalletListeners(this.wallet);
+      void this.reconcile();
+    }
+
     const key = WALLET_CONNECTED_STORAGE_KEY;
     // The storage event is the only cross-tab connect signal; the provider emits nothing on connect.
     if (this.options.subscribeStorage) {
@@ -307,8 +313,21 @@ export class WalletSession {
     this.stopped = true;
     this.started = false;
     for (const cleanup of this.cleanups.splice(0)) cleanup();
-    this.wallet?.off("accountsChanged", this.onAccountsChanged);
-    this.wallet?.off("disconnect", this.onDisconnect);
+    this.detachWalletListeners();
+  }
+
+  private attachWalletListeners(wallet: XcpWallet) {
+    if (this.walletListening) return;
+    wallet.on("accountsChanged", this.onAccountsChanged);
+    wallet.on("disconnect", this.onDisconnect);
+    this.walletListening = true;
+  }
+
+  private detachWalletListeners() {
+    if (!this.walletListening || !this.wallet) return;
+    this.wallet.off("accountsChanged", this.onAccountsChanged);
+    this.wallet.off("disconnect", this.onDisconnect);
+    this.walletListening = false;
   }
 
   private initWallet(provider: XcpProvider) {
@@ -321,8 +340,7 @@ export class WalletSession {
       },
     });
     this.wallet = wallet;
-    wallet.on("accountsChanged", this.onAccountsChanged);
-    wallet.on("disconnect", this.onDisconnect);
+    this.attachWalletListeners(wallet);
 
     const stored = storageGet(WALLET_CONNECTED_STORAGE_KEY);
     if (stored && stored !== "1") {
@@ -389,8 +407,7 @@ export class WalletSession {
   }
 
   private unbind() {
-    this.wallet?.off("accountsChanged", this.onAccountsChanged);
-    this.wallet?.off("disconnect", this.onDisconnect);
+    this.detachWalletListeners();
     this.wallet = null;
     this.descriptor = null;
     this.keyedPublicKey = null;
