@@ -1,6 +1,25 @@
 # Changelog
 
-## Unreleased
+## 0.6.0 (2026-12-08)
+
+Opt-in Casa Tookan adapter (`@xcp/wallet-sdk/casatookan` and `CASATOOKAN_WALLET`
+from `@xcp/wallet-sdk/web`, excluded from `KNOWN_WALLETS`): mainnet Legacy,
+Native SegWit and BIP-86 Taproot key-path signing, selected inputs, preserved
+foreign signatures and proprietary PSBT fields, ECDSA/Taproot sighashes, single-
+approval batches up to 20 PSBTs, explicit `ECDSA-BIP86` Taproot message proofs,
+validated optional `fees` declarations (`PsbtDeclaredFee` on `SignPsbtParams`),
+and dual `autoFinalize`/`autoFinalized` partial-signing options. Capabilities
+explicitly report `intentValidation: "none"` and `taprootTreeKeyPath: false`.
+
+SDK-wide signing and lifecycle improvements:
+
+- `composeAndBroadcast` / `composeFromUtxoAndBroadcast` PSBT fallback now signs
+  unset Taproot inputs with `SIGHASH_DEFAULT` (`0x00`) instead of `SIGHASH_ALL`,
+  and respects any explicit input `sighashType`.
+- `WalletSession.start()` reattaches wallet listeners idempotently across
+  stop/start cycles (React StrictMode) and `connect()`-before-`start()` flows.
+- Listing-specific PSBT batch limits (`signing.psbtBatch.maxListingRequests` and
+  `listingPsbtBatchLimit`).
 
 Horizon message signing now always sends the selected granted address, including
 connection proofs and ordinary active-account signatures. JSON-RPC errors are

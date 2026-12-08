@@ -211,7 +211,7 @@ raw provider error or `disconnect` payload.
 ## Install
 
 ```json
-"@xcp/wallet-sdk": "github:XCP/wallet-sdk#v0.5.0"
+"@xcp/wallet-sdk": "github:XCP/wallet-sdk#v0.6.0"
 ```
 
 Builds on install (`prepare`). Ships ESM and type declarations.
