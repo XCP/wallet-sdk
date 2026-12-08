@@ -53,6 +53,17 @@ export interface ConnectResult {
  * `reveal` (a reveal the site had signed) and refuses a request carrying it.
  * A Core 11.5 Taproot compose goes through `signCommitAndReveal`.
  */
+/** Fee kind recognized by wallets that label declared fee outputs on their signing sheet. */
+export type PsbtDeclaredFeeKind = "service" | "royalty" | "tip";
+
+/** Optional exact-output fee declaration (e.g. Casa Tookan `signPsbt` / `signPsbts` `fees`). */
+export interface PsbtDeclaredFee {
+  kind: PsbtDeclaredFeeKind;
+  address: string;
+  /** Exact output amount in satoshis (positive safe integer). */
+  sats: number;
+}
+
 export interface SignPsbtParams<Intent = unknown> {
   hex: string;
   signInputs?: Record<string, number[]>;
@@ -67,6 +78,8 @@ export interface SignPsbtParams<Intent = unknown> {
    */
   inscription?: { revealScript: string; tapInternalKey: string };
   intent?: Intent;
+  /** Optional site fee outputs (at most 3) to label in wallets that support declared fees. */
+  fees?: PsbtDeclaredFee[];
 }
 
 /** A complete xcp_signPsbt request, as a host may build it up front. */

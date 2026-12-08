@@ -14,6 +14,8 @@ import {
   verifyCasaPsbt,
 } from "./psbt";
 
+export type { CasaSigningOptions };
+
 export interface CasaTookanProvider {
   requestAccounts(): Promise<unknown>;
   getAccounts(): Promise<unknown>;
@@ -55,7 +57,7 @@ export function getCasaTookanProvider(): CasaTookanProvider | null {
 }
 
 export function casaTookanMessageVerification(address: string): NonNullable<ConnectionProof["verification"]> {
-  return address.startsWith("bc1p")
+  return /^bc1p/i.test(address)
     ? { method: "ECDSA-BIP86", format: "legacy_recoverable" }
     : CASATOOKAN_MESSAGE_VERIFICATION;
 }
@@ -82,11 +84,16 @@ function signingCapabilities(batch: boolean): ProviderPsbtSigningCapabilities {
   };
 }
 
+function safeAccountList(value: unknown): string[] | null {
+  return Array.isArray(value) && value.every((address) => typeof address === "string") ? value : null;
+}
+
 function accountList(value: unknown): string[] {
-  if (!Array.isArray(value) || !value.every((address) => typeof address === "string")) {
+  const accounts = safeAccountList(value);
+  if (!accounts) {
     throw new WalletSdkError("invalid_response", "Casa Tookan returned invalid accounts");
   }
-  return value;
+  return accounts;
 }
 
 function supportsAddress(address: string): boolean {
@@ -126,6 +133,7 @@ export function createCasaTookanProvider(
   let disconnected = false;
   let revision = 0;
   let signing = false;
+  const accountListeners = new Map<(...args: unknown[]) => void, (...args: unknown[]) => void>();
   const disconnectListeners = new Map<(...args: unknown[]) => void, (...args: unknown[]) => void>();
 
   function endSession(): void {
@@ -136,14 +144,18 @@ export function createCasaTookanProvider(
   async function passiveAccount(): Promise<WalletAddress | null> {
     if (disconnected) return null;
     if (accountList(await wallet.getAccounts()).length === 0) {
-      // Casa has no cold-worker state: an empty grant invalidates cached identity.
+      // Casa Tookan has no cold-worker state: an empty grant invalidates cached identity.
       endSession();
       return null;
     }
     try {
       return await activeAccount();
     } catch (error) {
-      if (error instanceof WalletSdkError && (error.code === "capability" || error.code === "unauthorized"))
+      if (
+        error instanceof WalletSdkError &&
+        (error.code === "unauthorized" ||
+          (error.code === "capability" && !/account changed/i.test(error.message)))
+      )
         endSession();
       throw error;
     }
@@ -155,7 +167,7 @@ export function createCasaTookanProvider(
   }
 
   async function activeAccount(): Promise<WalletAddress> {
-    if (disconnected) throw new WalletSdkError("disconnected", "Reconnect Casa Tookan before signing");
+    if (disconnected) throw new WalletSdkError("unauthorized", "Reconnect Casa Tookan before signing");
     await requireMainnet();
     const [address] = accountList(await wallet.getAccounts());
     if (!address) throw new WalletSdkError("unauthorized", "Connect Casa Tookan before signing");
@@ -178,7 +190,7 @@ export function createCasaTookanProvider(
       );
     const [current] = accountList(await wallet.getAccounts());
     if (current !== address)
-      throw new WalletSdkError("disconnected", "Casa Tookan account changed; reconnect and retry");
+      throw new WalletSdkError("capability", "Casa Tookan account changed; reconnect and retry");
     return { address, publicKey, type };
   }
 
@@ -198,7 +210,7 @@ export function createCasaTookanProvider(
     const start = revision;
     try {
       const account = await activeAccount();
-      if (revision !== start) throw new WalletSdkError("disconnected", "Casa Tookan account changed");
+      if (revision !== start) throw new WalletSdkError("capability", "Casa Tookan account changed");
       const result = await action(account);
       const current = await activeAccount();
       if (
@@ -206,7 +218,7 @@ export function createCasaTookanProvider(
         current.address !== account.address ||
         current.publicKey !== account.publicKey
       )
-        throw new WalletSdkError("disconnected", "Casa Tookan account changed; reconnect and retry");
+        throw new WalletSdkError("capability", "Casa Tookan account changed; reconnect and retry");
       return result;
     } finally {
       signing = false;
@@ -307,22 +319,50 @@ export function createCasaTookanProvider(
       }
     },
     on: (event, handler) => {
-      if (event === "disconnect" && !disconnectListeners.has(handler)) {
+      if (event === "accountsChanged") {
+        if (accountListeners.has(handler)) return;
+        const wrapped = (value: unknown) => {
+          if (disconnected) return;
+          const accounts = safeAccountList(value);
+          if (!accounts || accounts.length === 0 || !supportsAddress(accounts[0]!)) return;
+          handler([accounts[0]!]);
+        };
+        accountListeners.set(handler, wrapped);
+        wallet.on("accountsChanged", wrapped);
+        return;
+      }
+      if (event === "disconnect") {
+        if (disconnectListeners.has(handler)) return;
         const onAccounts = (value: unknown) => {
-          const accounts = accountList(value);
+          if (disconnected) return;
+          const accounts = safeAccountList(value);
           // XCP uses [] for a locked wallet; Casa Tookan has lost the usable account.
-          if (accounts.length === 0 || !supportsAddress(accounts[0]!)) handler({});
+          if (!accounts || accounts.length === 0 || !supportsAddress(accounts[0]!)) handler({});
         };
         disconnectListeners.set(handler, onAccounts);
         wallet.on("accountsChanged", onAccounts);
+        wallet.on("disconnect", handler);
+        return;
       }
       wallet.on(event, handler);
     },
     removeListener: (event, handler) => {
-      const onAccounts = event === "disconnect" ? disconnectListeners.get(handler) : undefined;
-      if (onAccounts) {
-        wallet.removeListener("accountsChanged", onAccounts);
-        disconnectListeners.delete(handler);
+      if (event === "accountsChanged") {
+        const wrapped = accountListeners.get(handler);
+        if (wrapped) {
+          wallet.removeListener("accountsChanged", wrapped);
+          accountListeners.delete(handler);
+        }
+        return;
+      }
+      if (event === "disconnect") {
+        const onAccounts = disconnectListeners.get(handler);
+        if (onAccounts) {
+          wallet.removeListener("accountsChanged", onAccounts);
+          disconnectListeners.delete(handler);
+        }
+        wallet.removeListener("disconnect", handler);
+        return;
       }
       wallet.removeListener(event, handler);
     },

@@ -189,4 +189,23 @@ What this environment cannot establish is which signer-core hash ships in each
 iOS/Android release, native lifecycle behavior, or practical mobile size limits.
 Those need installed-device tests. End-to-end marketplace offer/fill and
 Counterparty asset semantics remain our integration work, not questions about
-whether Casa can produce these signatures.
+whether Casa Tookan can produce these signatures.
+
+## Upstream update — 2026-11-02 (`a9fdf17`)
+
+As of 2026-12-07, `devapp.casatookan.com/version.json` reports commit `a9fdf17`
+(`2026-11-02T17:03:25Z`) and `signer-core.js` SHA-256
+`4a9919758900b9ed3b21a0f31809da819c55a28586aaec166995c1486f54728d`:
+
+- Mobile 2.1.1 includes chunked base64 PSBT preparation and fixed `p2tr` labels,
+  but does **not** include `autoFinalized` or `CasaTookanBitcoinProvider` events.
+- `a9fdf17` adds `autoFinalized` support (while continuing to honor `autoFinalize`),
+  live `CasaTookanBitcoinProvider` events, declared `fees` (`service` / `royalty` / `tip`,
+  exact output match, max 3), expanded Counterparty decoders, and `treeSpend`
+  (Taproot script-path and tree-bearing key-path signing) plus bare-multisig dust recovery
+  in `signer-core.js`.
+- Because `window.casaTookan` exposes no app version or signing-capability flags,
+  the adapter continues to send both `autoFinalize: false` and `autoFinalized: false`,
+  uses the Unisat bridge for account events, retains the 64 KiB cap pending device QA,
+  and continues to report `taprootTreeKeyPath: false` until builds carrying `treeSpend`
+  can be distinguished from mobile 2.1.1.

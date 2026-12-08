@@ -1,6 +1,6 @@
 import { secp256k1 } from "@noble/curves/secp256k1";
 import { base64, hex } from "@scure/base";
-import { Address, OutScript, p2wpkh, Transaction } from "@scure/btc-signer";
+import { Address, OutScript, p2tr, p2wpkh, Transaction } from "@scure/btc-signer";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createCasaTookanProvider } from "@/casatookan/provider";
 import { configureWalletSdk } from "@/config";
@@ -84,12 +84,15 @@ afterEach(() => {
 describe("compose PSBT path", () => {
   it("routes Casa Tookan through PSBT fallback and finalizes before broadcast", async () => {
     stubNode(coreCompose());
-    const signPsbt = vi.fn(async (encoded: string, options: { autoFinalize: false }) => {
-      expect(options.autoFinalize).toBe(false);
-      const tx = Transaction.fromPSBT(hex.decode(encoded));
-      tx.sign(PRIV);
-      return hex.encode(tx.toPSBT());
-    });
+    const signPsbt = vi.fn(
+      async (encoded: string, options: { autoFinalize: false; autoFinalized: false }) => {
+        expect(options.autoFinalize).toBe(false);
+        expect(options.autoFinalized).toBe(false);
+        const tx = Transaction.fromPSBT(hex.decode(encoded));
+        tx.sign(PRIV);
+        return hex.encode(tx.toPSBT());
+      },
+    );
     const wallet = new XcpWallet(
       createCasaTookanProvider({
         getAccounts: async () => [ADDR],
@@ -122,6 +125,92 @@ describe("compose PSBT path", () => {
     expect(signPsbt).toHaveBeenCalledOnce();
     expect(broadcastTransaction).toHaveBeenCalledOnce();
     expect(Transaction.fromRaw(hex.decode(receipt.signedHex)).getInput(0).finalScriptWitness).toHaveLength(2);
+  });
+
+  it("routes Taproot Casa Tookan compose through PSBT fallback with SIGHASH_DEFAULT", async () => {
+    const tr = p2tr(PUB.slice(1));
+    const trParent = new Transaction({ allowUnknownInputs: true });
+    trParent.addOutputAddress(tr.address, 10_000n);
+    trParent.addInput({ txid: hex.decode("dd".repeat(32)), index: 0, finalScriptSig: hex.decode("51") });
+    const trComposeTx = new Transaction({ allowUnknownInputs: true });
+    trComposeTx.addInput({ txid: hex.decode(trParent.id), index: 0 });
+    trComposeTx.addOutputAddress(tr.address, 9_000n);
+
+    vi.stubGlobal("fetch", (async (input: string | URL) => {
+      const url = String(input);
+      if (url.includes("/bitcoin/transactions/")) {
+        return new Response(
+          JSON.stringify({
+            result: {
+              txid: trParent.id,
+              hex: trParent.hex,
+              vout: [{ value: 0.0001, n: 0, scriptPubKey: { hex: hex.encode(tr.script) } }],
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          result: {
+            rawtransaction: hex.encode(trComposeTx.unsignedTx),
+            psbt: base64.encode(trComposeTx.toPSBT()),
+          },
+        }),
+        { status: 200 },
+      );
+    }) as unknown as typeof fetch);
+
+    const signPsbt = vi.fn(
+      async (
+        encoded: string,
+        options: {
+          autoFinalize: false;
+          autoFinalized: false;
+          toSignInputs: { index: number; sighashTypes: number[] }[];
+        },
+      ) => {
+        expect(options.autoFinalize).toBe(false);
+        expect(options.autoFinalized).toBe(false);
+        expect(options.toSignInputs[0]?.sighashTypes).toEqual([0]);
+        const tx = Transaction.fromPSBT(hex.decode(encoded));
+        tx.updateInput(0, { tapInternalKey: PUB.slice(1) }, true);
+        tx.signIdx(PRIV, 0, [0]);
+        return hex.encode(tx.toPSBT());
+      },
+    );
+    const wallet = new XcpWallet(
+      createCasaTookanProvider({
+        getAccounts: async () => [tr.address],
+        requestAccounts: async () => [tr.address],
+        getPublicKey: async () => hex.encode(PUB),
+        getNetwork: async () => "livenet",
+        signMessage: async () => {
+          throw new Error("No message expected");
+        },
+        signPsbt,
+        on: () => {},
+        removeListener: () => {},
+      }),
+    );
+    const broadcastTransaction = vi.fn(async () => TXID);
+    const receipt = await composeAndBroadcast(
+      {
+        address: tr.address,
+        publicKey: hex.encode(PUB),
+        connectionProof: null,
+        signTransaction: (encoded) => wallet.signTransaction(encoded),
+        signPsbt: (encoded, inputs, types) => wallet.signPsbt(encoded, inputs, types),
+        broadcastTransaction,
+      },
+      "send",
+      { asset: "XCP" },
+      { feeRate: 1 },
+    );
+    expect(receipt.txid).toBe(TXID);
+    expect(signPsbt).toHaveBeenCalledOnce();
+    expect(broadcastTransaction).toHaveBeenCalledOnce();
+    expect(Transaction.fromRaw(hex.decode(receipt.signedHex)).getInput(0).finalScriptWitness).toHaveLength(1);
   });
   it("decodes Core's base64, fills prevouts from the node, signs, finalizes and broadcasts", async () => {
     const urls = stubNode(coreCompose());

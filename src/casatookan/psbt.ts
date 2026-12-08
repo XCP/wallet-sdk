@@ -1,19 +1,24 @@
 import { schnorr, secp256k1 } from "@noble/curves/secp256k1";
 import { sha256 } from "@noble/hashes/sha256";
 import { hex } from "@scure/base";
-import { p2pkh, p2tr, p2wpkh, RawTx, Transaction } from "@scure/btc-signer";
+import { Address, OutScript, p2pkh, p2tr, p2wpkh, RawTx, Transaction } from "@scure/btc-signer";
 import { WalletSdkError } from "@/errors";
-import type { WalletAddress } from "@/provider/types";
+import type { PsbtDeclaredFee, PsbtDeclaredFeeKind, WalletAddress } from "@/provider/types";
 import { assertSameTransaction, readPsbt, readRawTransaction, VERIFY_TX_OPTIONS } from "@/transaction/verify";
 
 export const CASA_BATCH_LIMIT = 20;
 // Larger requests overflow the dev wallet's PSBT preparation, before signing.
 export const CASA_PSBT_BYTES = 65_536;
+export const CASA_MAX_FEES = 3;
 export const CASA_SIGHASHES = [0, 1, 2, 3, 129, 130, 131];
+
+const FEE_KINDS = new Set<PsbtDeclaredFeeKind>(["service", "royalty", "tip"]);
 
 export interface CasaSigningOptions {
   autoFinalize: false;
+  autoFinalized: false;
   toSignInputs: { index: number; address: string; sighashTypes: number[] }[];
+  fees?: PsbtDeclaredFee[];
 }
 
 const sameBytes = (a: Uint8Array | undefined, b: Uint8Array | undefined) =>
@@ -42,11 +47,65 @@ function payment(account: WalletAddress) {
   return account.type === "p2tr" ? p2tr(key.slice(1)) : account.type === "p2pkh" ? p2pkh(key) : p2wpkh(key);
 }
 
+function parseDeclaredFees(value: unknown, tx: Transaction): PsbtDeclaredFee[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) throw new WalletSdkError("invalid_argument", "Declared fees must be a list");
+  if (value.length === 0) return undefined;
+  if (value.length > CASA_MAX_FEES)
+    throw new WalletSdkError("invalid_argument", `Declare at most ${CASA_MAX_FEES} fees per PSBT`);
+  const used = new Set<number>();
+  const fees: PsbtDeclaredFee[] = [];
+  for (const item of value) {
+    if (!item || typeof item !== "object" || Array.isArray(item))
+      throw new WalletSdkError("invalid_argument", "Invalid declared fee entry");
+    const entry = item as Record<string, unknown>;
+    if (
+      Object.entries(entry).some(([key, v]) => v !== undefined && !["kind", "address", "sats"].includes(key))
+    )
+      throw new WalletSdkError("invalid_argument", "Declared fees support only kind, address and sats");
+    const { kind, address, sats } = entry;
+    if (typeof kind !== "string" || !FEE_KINDS.has(kind as PsbtDeclaredFeeKind))
+      throw new WalletSdkError("invalid_argument", "Declared fee kind must be service, royalty or tip");
+    if (typeof sats !== "number" || !Number.isSafeInteger(sats) || sats <= 0)
+      throw new WalletSdkError("invalid_argument", "Declared fee sats must be a positive integer");
+    if (typeof address !== "string")
+      throw new WalletSdkError("invalid_argument", "Declared fee requires a valid Bitcoin address");
+    let script: Uint8Array;
+    let canonical: string;
+    try {
+      script = OutScript.encode(Address().decode(address));
+      canonical = Address().encode(OutScript.decode(script));
+    } catch {
+      throw new WalletSdkError("invalid_argument", "Declared fee requires a valid Bitcoin address");
+    }
+    const target = BigInt(sats);
+    let matched = -1;
+    for (let index = 0; index < tx.outputsLength; index++) {
+      if (used.has(index)) continue;
+      const out = tx.getOutput(index);
+      if (out.amount === target && sameBytes(out.script, script)) {
+        matched = index;
+        break;
+      }
+    }
+    if (matched < 0)
+      throw new WalletSdkError("invalid_argument", "Declared fee does not match a transaction output");
+    used.add(matched);
+    fees.push({ kind: kind as PsbtDeclaredFeeKind, address: canonical, sats });
+  }
+  return fees;
+}
+
 export function prepareCasaPsbt(value: unknown, account: WalletAddress) {
   if (!value || typeof value !== "object" || Array.isArray(value))
     throw new WalletSdkError("invalid_argument", "A PSBT request is required");
   const request = value as Record<string, unknown>;
-  if (Object.keys(request).some((key) => !["hex", "signInputs", "sighashTypes", "intent"].includes(key)))
+  if (
+    Object.entries(request).some(
+      ([key, entry]) =>
+        entry !== undefined && !["hex", "signInputs", "sighashTypes", "intent", "fees"].includes(key),
+    )
+  )
     throw new WalletSdkError("capability", "Casa Tookan does not support inscription or reveal signing");
   if (typeof request.hex !== "string" || !/^(?:[0-9a-f]{2})+$/i.test(request.hex))
     throw new WalletSdkError("invalid_argument", "A hex PSBT is required");
@@ -81,9 +140,12 @@ export function prepareCasaPsbt(value: unknown, account: WalletAddress) {
   )
     throw new WalletSdkError("invalid_argument", "Sighash types must be indexed by transaction input");
   const prevouts = Array.from({ length: tx.inputsLength }, (_, index) => prevout(tx, index));
+  const fees = parseDeclaredFees(request.fees, tx);
   const expected = payment(account).script;
   const options: CasaSigningOptions = {
     autoFinalize: false,
+    autoFinalized: false,
+    ...(fees ? { fees } : {}),
     toSignInputs: indices.map((index) => {
       const input = tx.getInput(index);
       if (!sameBytes(prevouts[index]!.script, expected))

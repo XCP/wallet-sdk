@@ -9,6 +9,7 @@ import {
 } from "@/casatookan/provider";
 import { configureWalletSdk } from "@/config";
 import { legacyMessageHash } from "@/crypto/bip322";
+import { XcpWallet } from "@/provider/wallet";
 import { WALLET_CONNECTED_STORAGE_KEY, WalletSession } from "@/session";
 import { readPsbt } from "@/transaction/verify";
 import { CASATOOKAN_WALLET } from "@/wallets/casatookan";
@@ -131,7 +132,7 @@ describe("Casa Tookan pilot", () => {
     await provider.request({ method: "xcp_disconnect" });
     expect(await provider.request({ method: "xcp_accounts" })).toEqual([]);
     await expect(provider.request({ method: "xcp_signMessage", params: ["hello"] })).rejects.toMatchObject({
-      code: "disconnected",
+      code: "unauthorized",
     });
     await provider.request({ method: "xcp_requestAccounts" });
     expect(casa.requestAccounts).not.toHaveBeenCalled();
@@ -200,6 +201,7 @@ describe("Casa Tookan pilot", () => {
     };
     expect(casa.signPsbt).toHaveBeenCalledWith(hex.encode(tx.toPSBT()), {
       autoFinalize: false,
+      autoFinalized: false,
       toSignInputs: [{ index: 0, address, sighashTypes: [1] }],
     });
     const result = readPsbt(signed.hex);
@@ -344,7 +346,80 @@ describe("Casa Tookan pilot", () => {
       kind === "psbt"
         ? sign(casa)
         : createCasaTookanProvider(casa).request({ method: "xcp_signMessage", params: ["hello"] });
-    await expect(request).rejects.toMatchObject({ code: "disconnected" });
+    await expect(request).rejects.toMatchObject({ code: "capability" });
+    expect([...casa.listeners.values()].every((listeners) => listeners.size === 0)).toBe(true);
+  });
+
+  it("never triggers XcpWallet durableRequest retries on account changes or local disconnect", async () => {
+    const casa = fakeCasa();
+    const originalPsbt = casa.signPsbt.getMockImplementation()!;
+    casa.signPsbt.mockImplementationOnce(async (encoded, options) => {
+      const result = await originalPsbt(encoded, options);
+      casa.emit("accountsChanged", [other.address]);
+      casa.emit("accountsChanged", [segwit.address]);
+      return result;
+    });
+    const wallet = new XcpWallet(createCasaTookanProvider(casa));
+    await expect(wallet.signPsbt(hex.encode(fixture().toPSBT()))).rejects.toMatchObject({
+      code: "capability",
+    });
+    expect(casa.signPsbt).toHaveBeenCalledOnce();
+
+    const originalMessage = casa.signMessage.getMockImplementation()!;
+    casa.signMessage.mockImplementationOnce(async (message) => {
+      const result = await originalMessage(message);
+      casa.emit("accountsChanged", [other.address]);
+      casa.emit("accountsChanged", [segwit.address]);
+      return result;
+    });
+    await expect(wallet.signMessage("hello")).rejects.toMatchObject({ code: "capability" });
+    expect(casa.signMessage).toHaveBeenCalledOnce();
+
+    await wallet.disconnect();
+    await expect(wallet.signMessage("after disconnect")).rejects.toMatchObject({ code: "unauthorized" });
+    expect(casa.signMessage).toHaveBeenCalledOnce();
+  });
+
+  it("does not resurrect a disconnected session when Casa Tookan switches accounts", async () => {
+    const casa = fakeCasa();
+    const session = new WalletSession({ provider: createCasaTookanProvider(casa) });
+    session.start();
+    await session.connect();
+    expect(session.getState().readyState).toBe("connected");
+    await session.disconnect();
+    expect(session.getState()).toMatchObject({ readyState: "disconnected", address: null });
+    casa.emit("accountsChanged", [other.address]);
+    casa.emit("accountsChanged", []);
+    expect(session.getState()).toMatchObject({ readyState: "disconnected", address: null });
+    session.stop();
+  });
+
+  it("clears the session without adopting unsupported accounts or failing on malformed events", async () => {
+    const casa = fakeCasa();
+    const provider = createCasaTookanProvider(casa);
+    const seenAccounts: unknown[] = [];
+    const disconnected = vi.fn();
+    provider.on("accountsChanged", (accounts) => seenAccounts.push(accounts));
+    provider.on("disconnect", disconnected);
+
+    casa.emit("accountsChanged", [nested.address]);
+    casa.emit("accountsChanged", []);
+    casa.emit("accountsChanged", "not-an-array");
+    expect(seenAccounts).toEqual([]);
+    expect(disconnected).toHaveBeenCalledTimes(3);
+
+    casa.emit("accountsChanged", [other.address]);
+    expect(seenAccounts).toEqual([[other.address]]);
+  });
+
+  it("does not attach duplicate listeners when connect precedes start", async () => {
+    const casa = fakeCasa();
+    vi.stubGlobal("window", { casaTookan: { isCasaTookan: true }, unisat: casa });
+    const session = new WalletSession({ wallets: discoverWallets([CASATOOKAN_WALLET]) });
+    await session.connect("casatookan");
+    session.start();
+    expect(casa.listeners.get("accountsChanged")?.size).toBe(2);
+    session.stop();
     expect([...casa.listeners.values()].every((listeners) => listeners.size === 0)).toBe(true);
   });
 
@@ -401,8 +476,8 @@ describe("Casa Tookan pilot", () => {
     provider.on("accountsChanged", listener);
     casa.signPsbt.mockRejectedValueOnce({ code: 4001, message: "User rejected" });
     await expect(sign(casa)).rejects.toMatchObject({ code: "user_rejected" });
-    casa.emit("accountsChanged", []);
-    expect(listener).toHaveBeenCalledWith([]);
+    casa.emit("accountsChanged", [other.address]);
+    expect(listener).toHaveBeenCalledWith([other.address]);
     provider.removeListener("accountsChanged", listener);
     expect(casa.listeners.get("accountsChanged")?.size).toBe(0);
   });
@@ -576,5 +651,77 @@ describe("Casa Tookan pilot", () => {
     });
     await pending;
     await expect(provider.request({ method: "xcp_signPsbt", params })).resolves.toHaveProperty("hex");
+  });
+
+  it("ignores undefined optional request fields while still refusing populated unsupported ones", async () => {
+    const casa = fakeCasa();
+    await expect(sign(casa, fixture(), { inscription: undefined, fees: undefined })).resolves.toHaveProperty(
+      "hex",
+    );
+    expect(casa.signPsbt).toHaveBeenCalledOnce();
+  });
+
+  it("validates and forwards declared fees to Casa Tookan signPsbt and signPsbts", async () => {
+    const tx = fixture();
+    tx.updateOutput(0, { amount: 18_000n });
+    tx.addOutputAddress(other.address, 750n);
+    const casa = fakeCasa();
+    const fees = [{ kind: "service" as const, address: other.address, sats: 750 }];
+    await expect(sign(casa, tx, { fees })).resolves.toHaveProperty("hex");
+    expect(casa.signPsbt).toHaveBeenCalledWith(
+      hex.encode(tx.toPSBT()),
+      expect.objectContaining({ autoFinalize: false, autoFinalized: false, fees }),
+    );
+
+    // Empty fees array is omitted so Casa Tookan does not reject it as malformed.
+    casa.signPsbt.mockClear();
+    await expect(sign(casa, tx, { fees: [] })).resolves.toHaveProperty("hex");
+    expect(casa.signPsbt.mock.calls[0]?.[1]).not.toHaveProperty("fees");
+
+    // Batch signing preserves per-request declared fees.
+    const provider = createCasaTookanProvider(casa);
+    await expect(
+      provider.request({
+        method: "xcp_signPsbts",
+        params: [
+          {
+            requests: [{ hex: hex.encode(tx.toPSBT()), fees }, { hex: hex.encode(fixture().toPSBT()) }],
+          },
+        ],
+      }),
+    ).resolves.toHaveProperty("hexes");
+    expect(casa.signPsbts.mock.calls[0]?.[1]?.[0]).toMatchObject({ fees });
+    expect(casa.signPsbts.mock.calls[0]?.[1]?.[1]).not.toHaveProperty("fees");
+  });
+
+  it.each([
+    { fees: "not-an-array" },
+    { fees: [{ kind: "other", address: other.address, sats: 750 }] },
+    { fees: [{ kind: "service", address: other.address, sats: 0 }] },
+    { fees: [{ kind: "service", address: other.address, sats: 750.5 }] },
+    { fees: [{ kind: "service", address: "not-an-address", sats: 750 }] },
+    { fees: [{ kind: "service", address: other.address, sats: 750, label: "extra" }] },
+    { fees: [{ kind: "service", address: other.address, sats: 751 }] },
+    {
+      fees: [
+        { kind: "service", address: other.address, sats: 750 },
+        { kind: "tip", address: other.address, sats: 750 },
+      ],
+    },
+    {
+      fees: [
+        { kind: "service", address: other.address, sats: 750 },
+        { kind: "royalty", address: other.address, sats: 750 },
+        { kind: "tip", address: other.address, sats: 750 },
+        { kind: "tip", address: other.address, sats: 750 },
+      ],
+    },
+  ])("rejects invalid or unmatched declared fees before prompting: %j", async (extra) => {
+    const tx = fixture();
+    tx.updateOutput(0, { amount: 18_000n });
+    tx.addOutputAddress(other.address, 750n);
+    const casa = fakeCasa();
+    await expect(sign(casa, tx, extra)).rejects.toMatchObject({ code: "invalid_argument" });
+    expect(casa.signPsbt).not.toHaveBeenCalled();
   });
 });

@@ -28,8 +28,13 @@ The [development-wallet contract](casatookan-dev-spec.md) records the tested pro
 - Returned signatures are checked against the original transaction, key, prevouts and sighash.
   Existing signatures cannot disappear or change. Original PSBT metadata is retained, including
   proprietary fields stripped by Casa. Responses must remain partially signed as requested.
-- Raw compose signing uses the SDK's PSBT fallback. Signing never broadcasts; explicit broadcast
-  uses the SDK relay. Disconnect clears the local session; revoke the underlying grant in Casa.
+- Raw compose signing uses the SDK's PSBT fallback (`SIGHASH_DEFAULT` for Taproot, `SIGHASH_ALL`
+  for Legacy/SegWit). Signing never broadcasts; explicit broadcast uses the SDK relay. Disconnect
+  clears the local session and suppresses subsequent wallet account events until reconnect; revoke
+  the underlying grant in Casa Tookan.
+- Optional exact-output site fee declarations (`fees`: up to 3 `service` / `royalty` / `tip` entries)
+  are verified against the PSBT's outputs before forwarding to Casa Tookan's `signPsbt` / `signPsbts`
+  options so the signing sheet labels site fees cleanly instead of warning about undeclared BTC outputs.
 
 Application `intent` metadata is accepted but **not validated or displayed by Casa**. The capability
 report declares `intentValidation: "none"` and no wallet-validated marketplace bundles. Sites must
@@ -45,9 +50,10 @@ standalone Unisat extension is not detected as Casa Tookan.
 ## Evidence and remaining native QA
 
 Implementation follows the [integration guide](https://docs.casatookan.com/integrate.html)
-and the public `https://devapp.casatookan.com/` bridge inspected on 2026-10-20.
-Its `signPsbt` handler reads `autoFinalize`, not Unisat's `autoFinalized`.
-Unit tests use deterministic test keys and a bridge double. They are not evidence
+and the public `https://devapp.casatookan.com/` bridge (first inspected 2026-10-20; re-checked
+2026-12-07 on build `a9fdf17`). The adapter sends both `autoFinalize: false` and `autoFinalized: false`
+so older mobile builds (2.1.0/2.1.1) and newer web/mobile builds (`a9fdf17+`) both return partially
+signed PSBTs. Unit tests use deterministic test keys and a bridge double. They are not evidence
 that the installed iOS/Android signer behaves identically.
 
 Before enabling a production site:
@@ -101,3 +107,20 @@ a reusable SINGLE|ANYONECANPAY authorization, and twenty ordered transactions wi
 ALL/131 sighashes in one approval. These calls used the expanded SDK adapter, not direct
 bridge calls. All prevouts were synthetic and no transaction was broadcast.
 Results: [adapter QA](qa/casatookan-adapter-2026-10-20.json).
+
+## Upstream status update — 2026-11-02 (`a9fdf17` / mobile 2.1.1)
+
+Casa Tookan confirmed our 2026-10-20 report and updated `devapp.casatookan.com` to commit
+`a9fdf17` (built `2026-11-02T17:03:25Z`, `signer-core.js` SHA-256
+`4a9919758900b9ed3b21a0f31809da819c55a28586aaec166995c1486f54728d`):
+
+- **In mobile 2.1.1 and `a9fdf17`:** chunked base64 PSBT preparation (262 KiB PSBTs pass)
+  and corrected `p2tr` labels on `CasaTookanBitcoinProvider.getAddresses`.
+- **In `a9fdf17` (not in mobile 2.1.1):** `autoFinalized` honored alongside `autoFinalize`,
+  live `CasaTookanBitcoinProvider` events, optional `fees` declarations, expanded Counterparty
+  decoders, and `treeSpend` (Taproot script-path and tree-bearing key-path signing) in `signer-core.js`.
+- **Adapter policy unchanged for now:** `window.casaTookan` exposes only `{ isCasaTookan: true, version: "1", ... }`
+  with no build or capability marker, so the SDK cannot distinguish mobile 2.1.1 from newer builds
+  at runtime. Keep `autoFinalize: false` alongside `autoFinalized: false`, keep the Unisat event
+  bridge, keep the 64 KiB cap until installed-device tests confirm mobile headroom, and keep
+  `taprootTreeKeyPath: false` until newer store builds ship and can be detected safely.
