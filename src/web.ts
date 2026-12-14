@@ -25,12 +25,23 @@ export function subscribeStorageKey(key: string, onChange: (value: string | null
 export const isPageVisible = (): boolean =>
   typeof document === "undefined" || document.visibilityState === "visible";
 
+/** Fires when a hidden tab becomes visible again; no-op outside a browser. */
+export function subscribePageVisible(onVisible: () => void): () => void {
+  if (typeof document === "undefined") return () => {};
+  const handler = () => {
+    if (document.visibilityState === "visible") onVisible();
+  };
+  document.addEventListener("visibilitychange", handler);
+  return () => document.removeEventListener("visibilitychange", handler);
+}
+
 /** Browser defaults for `WalletSessionOptions`: every supported wallet, chosen at connect. */
 export function webSessionOptions() {
   return {
     wallets: discoverWallets(),
     subscribeStorage: subscribeStorageKey,
     isVisible: isPageVisible,
+    subscribeVisible: subscribePageVisible,
     origin: typeof window === "undefined" ? undefined : window.location.origin,
   };
 }

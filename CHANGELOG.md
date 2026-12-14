@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.7.0 (2026-12-14)
+
+Session reconciliation and `xcp_getAddresses` gating:
+
+- **Probe before authorized read:** `WalletSession` no longer calls `xcp_getAddresses`
+  speculatively during optimistic restore from `localStorage` or cross-tab storage
+  adoption. Cached display metadata still hydrates synchronously (preserving locked
+  reload UX), while live `xcp_getAddresses` runs only after `xcp_accounts` confirms
+  an active unlocked grant, on `accountsChanged`, or inside `connect()` / `readyToSign()`.
+  Also removes a duplicate `xcp_getAddresses` call during `connect()`.
+- **Single source of truth for wallet capabilities:** `WalletSessionState` now exposes
+  `signingCapabilities`, `addressReport` (the raw payload returned by the latest live
+  `xcp_getAddresses` response, including host-specific fields), and
+  `addressMetadataSynced`. `WalletSession.refreshAddresses()` (also exposed on
+  `useWallet()`) provides a gated read that reuses the synced live report or probes
+  `xcp_accounts` first, returning `null` without calling `xcp_getAddresses` when
+  disconnected, locked, or `reload_required`. `XcpWallet.getAddressReport()` returns
+  both parsed metadata and the raw wallet object.
+- **Event-driven reconciliation with backoff:** `webSessionOptions()` now wires
+  `subscribePageVisible` (`visibilitychange` → `"visible"`, throttled with a 5s gap)
+  so returning to a tab reconciles immediately. The default backstop cadence moves
+  from 15s to 60s and backs off up to 5 minutes on consecutive empty `xcp_accounts`
+  replies until visibility, account events, or `connect()` reset it. Explicit
+  `reconcileMs` values remain fixed.
+
 ## 0.6.0 (2026-12-08)
 
 Opt-in Casa Tookan adapter (`@xcp/wallet-sdk/casatookan` and `CASATOOKAN_WALLET`

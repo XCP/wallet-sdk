@@ -20,6 +20,8 @@ export interface WalletContextValue extends WalletSessionState {
   forgetWallet: () => Promise<void>;
   /** Act as another of `accounts`; only meaningful when the wallet granted more than one. */
   switchAccount: WalletSession["switchAccount"];
+  /** Gated live `xcp_getAddresses` report; probes `xcp_accounts` first and returns null when locked/disconnected. */
+  refreshAddresses: WalletSession["refreshAddresses"];
   signMessage: WalletSession["signMessage"];
   signTransaction: WalletSession["signTransaction"];
   signPsbt: WalletSession["signPsbt"];
@@ -55,6 +57,7 @@ export function WalletProvider({ children, ...options }: WalletProviderProps) {
       disconnect: () => session.disconnect(),
       forgetWallet: () => session.forgetWallet(),
       switchAccount: (address) => session.switchAccount(address),
+      refreshAddresses: (options) => session.refreshAddresses(options),
       signMessage: (message) => session.signMessage(message),
       signTransaction: (hex) => session.signTransaction(hex),
       signPsbt: ((...args: Parameters<WalletSession["signPsbt"]>) =>

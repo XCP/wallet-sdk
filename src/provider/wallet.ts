@@ -97,6 +97,12 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   });
 }
 
+/** Parsed `xcp_getAddresses` metadata alongside the raw wallet payload. */
+export interface WalletAddressReport {
+  addresses: WalletAddresses | null;
+  raw: Record<string, unknown> | null;
+}
+
 /** The wallet's declared abilities. `null` means it did not say. */
 export interface WalletFeatures {
   getAddresses: boolean;
@@ -223,17 +229,30 @@ export class XcpWallet {
   }
 
   /**
+   * Passive. Returns both parsed metadata and the raw wallet payload (so hosts
+   * can read newer capability fields the SDK does not parse yet). Null fields
+   * on any failure, including builds without the method.
+   */
+  async getAddressReport(): Promise<WalletAddressReport> {
+    try {
+      const result = await this.request({ method: "xcp_getAddresses" }, Timeout.fast);
+      const raw =
+        result && typeof result === "object" && !Array.isArray(result)
+          ? (result as Record<string, unknown>)
+          : null;
+      return { addresses: parseWalletAddresses(result), raw };
+    } catch {
+      return { addresses: null, raw: null };
+    }
+  }
+
+  /**
    * Passive. Siblings only under a paired grant; `signing` only from reporting builds.
    * Null on any failure, including builds without the method. The key composes past
    * an OP_RETURN from a never-spent address.
    */
   async getAddresses(): Promise<WalletAddresses | null> {
-    try {
-      const result = await this.request({ method: "xcp_getAddresses" }, Timeout.fast);
-      return parseWalletAddresses(result);
-    } catch {
-      return null;
-    }
+    return (await this.getAddressReport()).addresses;
   }
 
   /** Any method in `XcpMethods`, for what the wrapper does not cover. */
