@@ -162,6 +162,7 @@ export type {
   XcpWalletEvents,
 } from "@/provider/types";
 export {
+  type WalletAddressReport,
   type WalletFeatures,
   XcpWallet,
   type XcpWalletOptions,

@@ -11,7 +11,7 @@ import {
   type WalletAddressAccess,
   walletAddressAccess,
 } from "@/provider/address-access";
-import type { IntentDescriber } from "@/provider/capabilities";
+import type { IntentDescriber, ProviderPsbtSigningCapabilities } from "@/provider/capabilities";
 import type { CommitAndRevealParams, CommitAndRevealResult } from "@/provider/commit-reveal";
 import { friendlyError } from "@/provider/friendly-error";
 import { createProofMessage, validateProof, verifyDeclaredConnectionSignature } from "@/provider/proof";
@@ -22,9 +22,10 @@ import type {
   SignPsbtParams,
   SignPsbtRequest,
   SignPsbtsRequest,
+  WalletAddresses,
   XcpProvider,
 } from "@/provider/types";
-import { parseWalletAddresses, XcpWallet } from "@/provider/wallet";
+import { parseWalletAddresses, type WalletAddressReport, XcpWallet } from "@/provider/wallet";
 import type { ComposeSigner } from "@/transaction/compose";
 import { forgetRememberedWallet, rememberedWallet, rememberWallet } from "@/wallets/choice";
 import type { WalletCandidate, WalletDescriptor, WalletId } from "@/wallets/descriptor";
@@ -79,6 +80,12 @@ export interface WalletSessionState {
    *  assets and sign its own inputs, but never signs anything this site
    *  verifies — an asset source, never the signer. */
   legacySource: string | null;
+  /** Parsed PSBT signing capabilities from the latest live `xcp_getAddresses`, or null. */
+  signingCapabilities: ProviderPsbtSigningCapabilities | null;
+  /** Raw payload from the latest live `xcp_getAddresses` response, for host-specific capability fields. */
+  addressReport: Record<string, unknown> | null;
+  /** True once live `xcp_getAddresses` has run after an active grant was confirmed for the current session state. */
+  addressMetadataSynced: boolean;
   /** True when a provider was supplied instead of being detected. */
   customProvider: boolean;
   /** Every supported wallet, installed or not. Empty without discovery. */
@@ -109,6 +116,8 @@ export interface WalletSessionOptions {
   subscribeStorage?: (key: string, onChange: (value: string | null) => void) => () => void;
   /** Whether the page is being looked at; the reconcile loop waits otherwise. */
   isVisible?: () => boolean;
+  /** Learn that a hidden page became visible again, so reconciliation runs right away. */
+  subscribeVisible?: (onVisible: () => void) => () => void;
   /** Ask for the paired Legacy/SegWit sibling at connect. */
   pairedAddresses?: boolean;
   /** Which addresses this site can verify signatures from. Decides the identity
@@ -117,7 +126,7 @@ export interface WalletSessionOptions {
   /** How a PSBT request's intent is named in a capability error. */
   describeIntent?: IntentDescriber;
   events?: WalletSessionEvents;
-  /** Passive reconcile cadence. Default 15s — 4 req/min against a 100/min origin limit. */
+  /** Passive reconcile cadence. Default 60s — empty replies back off up to 5m until visibility/events reset it. */
   reconcileMs?: number;
   /** Treat an empty passive answer as a lock. Off by default: a cold worker answers empty too. */
   lockOnEmptyReconcile?: boolean;
@@ -135,6 +144,10 @@ export interface WalletSessionOptions {
 export const WALLET_CONNECTED_STORAGE_KEY = "xcp-wallet-connected";
 /** Public display metadata only. Never substitutes for live signing permission. */
 const ADDRESS_METADATA_STORAGE_KEY = "xcp-wallet-addresses";
+
+const DEFAULT_RECONCILE_MS = 60_000;
+const MAX_EMPTY_RECONCILE_MS = 300_000;
+const VISIBLE_RECONCILE_MIN_GAP_MS = 5_000;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -169,6 +182,9 @@ const INITIAL: WalletSessionState = {
   lastError: null,
   addressAccess: CHECKING_ADDRESS_ACCESS,
   legacySource: null,
+  signingCapabilities: null,
+  addressReport: null,
+  addressMetadataSynced: false,
   customProvider: false,
   wallets: [],
   wallet: null,
@@ -196,6 +212,13 @@ export class WalletSession {
   private unlocking: { wallet: XcpWallet; promise: Promise<ConnectResult> } | null = null;
   /** Sticky for the page's lifetime: only a reload brings the bridge back. */
   private reloadRequired: WalletSdkError | null = null;
+  /** True once live `xcp_getAddresses` has been read for the current unlock/account epoch. */
+  private metadataSynced = false;
+  private metadataRefreshInFlight: { active: string; promise: Promise<void> } | null = null;
+  private reconciling: Promise<string[]> | null = null;
+  private reconcileTimer: ReturnType<typeof setTimeout> | null = null;
+  private emptyReconciles = 0;
+  private lastReconcileAt = 0;
   private cleanups: (() => void)[] = [];
 
   constructor(options: WalletSessionOptions = {}) {
@@ -287,15 +310,31 @@ export class WalletSession {
       this.cleanups.push(
         this.options.subscribeStorage(key, (value) => {
           if (this.stopped) return;
-          if (value && value !== "1") this.adopt(value, null);
-          else if (value === null) this.clearSession("disconnected");
+          if (value && value !== "1") {
+            this.adopt(value, null, "unverified", { fetchMetadata: false });
+            void this.reconcile();
+          } else if (value === null) {
+            this.clearSession("disconnected");
+          }
         }),
       );
     }
 
-    const ms = this.options.reconcileMs ?? 15_000;
-    const timer = setInterval(() => void this.reconcile(), ms);
-    this.cleanups.push(() => clearInterval(timer));
+    if (this.options.subscribeVisible) {
+      this.cleanups.push(
+        this.options.subscribeVisible(() => {
+          if (this.stopped || this.reloadRequired) return;
+          this.emptyReconciles = 0;
+          if (Date.now() - this.lastReconcileAt >= VISIBLE_RECONCILE_MIN_GAP_MS) {
+            void this.reconcile().finally(() => this.scheduleReconcile());
+          } else {
+            this.scheduleReconcile();
+          }
+        }),
+      );
+    }
+
+    this.scheduleReconcile();
 
     if (this.options.provider) {
       this.initWallet(this.options.provider);
@@ -312,8 +351,30 @@ export class WalletSession {
   stop(): void {
     this.stopped = true;
     this.started = false;
+    this.clearReconcileTimer();
     for (const cleanup of this.cleanups.splice(0)) cleanup();
     this.detachWalletListeners();
+  }
+
+  private clearReconcileTimer() {
+    if (this.reconcileTimer !== null) {
+      clearTimeout(this.reconcileTimer);
+      this.reconcileTimer = null;
+    }
+  }
+
+  private nextReconcileDelay(): number {
+    if (this.options.reconcileMs !== undefined) return this.options.reconcileMs;
+    return Math.min(DEFAULT_RECONCILE_MS * 2 ** Math.min(this.emptyReconciles, 3), MAX_EMPTY_RECONCILE_MS);
+  }
+
+  private scheduleReconcile() {
+    this.clearReconcileTimer();
+    if (this.stopped || !this.started || this.reloadRequired) return;
+    this.reconcileTimer = setTimeout(() => {
+      this.reconcileTimer = null;
+      void this.reconcile().finally(() => this.scheduleReconcile());
+    }, this.nextReconcileDelay());
   }
 
   private attachWalletListeners(wallet: XcpWallet) {
@@ -340,20 +401,31 @@ export class WalletSession {
       },
     });
     this.wallet = wallet;
+    this.metadataSynced = false;
+    this.metadataRefreshInFlight = null;
     this.attachWalletListeners(wallet);
 
     const stored = storageGet(WALLET_CONNECTED_STORAGE_KEY);
     if (stored && stored !== "1") {
-      this.set({ readyState: "connected", connectAction: "connect", activeAddress: stored, address: stored });
+      this.set({
+        readyState: "connected",
+        connectAction: "connect",
+        activeAddress: stored,
+        address: stored,
+        signingCapabilities: null,
+        addressReport: null,
+        addressMetadataSynced: false,
+      });
       try {
         const cached = JSON.parse(storageGet(ADDRESS_METADATA_STORAGE_KEY) ?? "null");
         const addresses =
           cached?.wallet === this.state.wallet ? parseWalletAddresses(cached?.addresses) : null;
-        if (addresses?.active.address === stored) void this.refreshAddressMetadata(stored, addresses);
+        if (addresses?.active.address === stored)
+          this.applyAddressMetadata(stored, addresses, { live: false });
       } catch {
         /* A malformed cache must not prevent wallet recovery. */
       }
-      void this.refreshAddressMetadata(stored);
+      // Probe xcp_accounts first; xcp_getAddresses runs only after an active unlocked grant is confirmed.
       void this.reconcile();
     } else {
       this.set({ readyState: "disconnected", connectAction: "connect" });
@@ -412,7 +484,15 @@ export class WalletSession {
     this.descriptor = null;
     this.keyedPublicKey = null;
     this.verifiedAddress = null;
-    this.set({ wallet: null });
+    this.metadataSynced = false;
+    this.metadataRefreshInFlight = null;
+    this.emptyReconciles = 0;
+    this.set({
+      wallet: null,
+      signingCapabilities: null,
+      addressReport: null,
+      addressMetadataSynced: false,
+    });
   }
 
   /** Which wallet a connect goes through, or null with the reason already published. */
@@ -471,12 +551,20 @@ export class WalletSession {
       this.markLocked();
       return;
     }
+    this.emptyReconciles = 0;
     this.set({ accounts });
     this.followAccount(accounts[0]!);
+    if (!this.metadataSynced) void this.refreshAddressMetadata(accounts[0]!);
+    this.scheduleReconcile();
   };
 
   private markLocked() {
-    if (this.state.readyState === "connected") this.set({ readyState: "locked" });
+    this.metadataSynced = false;
+    if (this.state.readyState === "connected") {
+      this.set({ readyState: "locked", addressMetadataSynced: false });
+    } else if (this.state.addressMetadataSynced) {
+      this.set({ addressMetadataSynced: false });
+    }
   }
 
   /** A switch inside the granted pair keeps identity and proof; any other account is a new identity, re-proved quietly. */
@@ -548,6 +636,7 @@ export class WalletSession {
   private markReloadRequired(error: WalletSdkError) {
     if (this.reloadRequired) return;
     this.reloadRequired = error;
+    this.clearReconcileTimer();
     this.set({
       readyState: "reload_required",
       connectAction: "reload",
@@ -563,6 +652,9 @@ export class WalletSession {
   private clearSession(readyState: WalletReadyState, connectError: string | null = null) {
     this.keyedPublicKey = null;
     this.verifiedAddress = null;
+    this.metadataSynced = false;
+    this.metadataRefreshInFlight = null;
+    this.emptyReconciles = 0;
     storageRemove(WALLET_CONNECTED_STORAGE_KEY);
     storageRemove(ADDRESS_METADATA_STORAGE_KEY);
     this.set({
@@ -575,12 +667,20 @@ export class WalletSession {
       publicKey: null,
       addressAccess: CHECKING_ADDRESS_ACCESS,
       legacySource: null,
+      signingCapabilities: null,
+      addressReport: null,
+      addressMetadataSynced: false,
       connectError,
     });
   }
 
   /** Only an actual account change resets identity; passive `xcp_accounts` replies repeat the active account. */
-  private adopt(addr: string, proof: ConnectionProof | null, status: ProofStatus = "unverified") {
+  private adopt(
+    addr: string,
+    proof: ConnectionProof | null,
+    status: ProofStatus = "unverified",
+    options: { fetchMetadata?: boolean } = {},
+  ) {
     const activeChanged = this.state.activeAddress !== addr;
     // Inside the granted pair the identity, its proof and the session stay; the metadata refresh re-derives the source.
     const withinPair = activeChanged && this.keepsIdentity(addr);
@@ -592,29 +692,45 @@ export class WalletSession {
       patch.connectionProof = null;
       patch.proofStatus = "unverified";
     }
-    if (activeChanged) patch.activeAddress = addr;
+    if (activeChanged) {
+      patch.activeAddress = addr;
+      this.metadataSynced = false;
+      patch.addressMetadataSynced = false;
+    }
     if (activeChanged && !withinPair) {
       patch.address = addr;
       this.keyedPublicKey = null;
       patch.publicKey = null;
       patch.addressAccess = CHECKING_ADDRESS_ACCESS;
       patch.legacySource = null;
+      patch.signingCapabilities = null;
+      patch.addressReport = null;
     }
     storageSet(WALLET_CONNECTED_STORAGE_KEY, addr);
     this.set(patch);
-    if (activeChanged) void this.refreshAddressMetadata(addr);
+    if (activeChanged && options.fetchMetadata !== false) void this.refreshAddressMetadata(addr);
   }
 
-  /** Identity and key come from one `xcp_getAddresses` answer; the key composes past an OP_RETURN from a never-spent address. */
-  private async refreshAddressMetadata(
+  /** Apply display metadata from either localStorage cache (`live: false`) or a live `xcp_getAddresses` reply (`live: true`). */
+  private applyAddressMetadata(
     active: string,
-    known?: Awaited<ReturnType<XcpWallet["getAddresses"]>>,
+    addresses: WalletAddresses | null,
+    options: { live: boolean; raw?: Record<string, unknown> | null },
   ) {
-    const addresses = known === undefined ? ((await this.wallet?.getAddresses()) ?? null) : known;
     if (this.stopped || this.state.activeAddress !== active) return;
+    if (options.live) this.metadataSynced = true;
     // Locked/cold providers cannot report metadata. Keep the last known display,
     // but readyToSign will still demand fresh metadata before using a paired grant.
-    if (!addresses && this.state.addressAccess.kind !== "checking") return;
+    if (!addresses && this.state.addressAccess.kind !== "checking") {
+      if (options.live) {
+        this.set({
+          signingCapabilities: null,
+          addressReport: options.raw ?? null,
+          addressMetadataSynced: true,
+        });
+      }
+      return;
+    }
     const access = walletAddressAccess(active, addresses, this.options.canSign ?? ANY_ADDRESS);
     const identity = access.identity ?? active;
     const match = [addresses?.active, addresses?.legacy, addresses?.segwit].find(
@@ -626,8 +742,15 @@ export class WalletSession {
       publicKey: this.keyedPublicKey?.publicKey ?? null,
       addressAccess: access,
       legacySource: access.legacySource,
+      ...(options.live
+        ? {
+            signingCapabilities: addresses?.signing ?? null,
+            addressReport: options.raw ?? null,
+            addressMetadataSynced: true,
+          }
+        : {}),
     });
-    if (addresses && addresses.active.address === active) {
+    if (options.live && addresses && addresses.active.address === active) {
       const { active: account, legacy, segwit } = addresses;
       const cached = JSON.stringify({
         wallet: this.state.wallet,
@@ -636,6 +759,29 @@ export class WalletSession {
       if (storageGet(ADDRESS_METADATA_STORAGE_KEY) !== cached)
         storageSet(ADDRESS_METADATA_STORAGE_KEY, cached);
     }
+  }
+
+  /** Identity, key and signing capabilities come from one `xcp_getAddresses` answer, deduplicated per active account. */
+  private refreshAddressMetadata(active: string, known?: WalletAddressReport): Promise<void> {
+    if (known !== undefined) {
+      this.applyAddressMetadata(active, known.addresses, { live: true, raw: known.raw });
+      return Promise.resolve();
+    }
+    if (this.metadataRefreshInFlight?.active === active) {
+      return this.metadataRefreshInFlight.promise;
+    }
+    const wallet = this.wallet;
+    if (!wallet) return Promise.resolve();
+    const promise = (async () => {
+      const report = await wallet.getAddressReport();
+      if (this.stopped || this.wallet !== wallet || this.state.activeAddress !== active) return;
+      this.applyAddressMetadata(active, report.addresses, { live: true, raw: report.raw });
+    })();
+    const entry = { active, promise };
+    this.metadataRefreshInFlight = entry;
+    return promise.finally(() => {
+      if (this.metadataRefreshInFlight === entry) this.metadataRefreshInFlight = null;
+    });
   }
 
   /** Declining the proof prompt is not declining to connect: the session stays, unverified. */
@@ -705,19 +851,69 @@ export class WalletSession {
   }
 
   /** An empty answer never demotes the optimistic state. */
-  private async reconcile() {
+  private async reconcile(): Promise<string[]> {
+    if (this.reconciling) return this.reconciling;
+    const run = this.runReconcile();
+    this.reconciling = run;
+    try {
+      return await run;
+    } finally {
+      if (this.reconciling === run) this.reconciling = null;
+    }
+  }
+
+  private async runReconcile(): Promise<string[]> {
     const wallet = this.wallet;
-    if (!wallet || this.stopped || this.disconnecting || this.reloadRequired) return;
-    if (!storageGet(WALLET_CONNECTED_STORAGE_KEY)) return;
-    if (this.options.isVisible && !this.options.isVisible()) return;
+    if (!wallet || this.stopped || this.disconnecting || this.reloadRequired) return [];
+    if (!storageGet(WALLET_CONNECTED_STORAGE_KEY)) return [];
+    if (this.options.isVisible && !this.options.isVisible()) return [];
+    this.lastReconcileAt = Date.now();
     try {
       const accounts = await wallet.getAccounts();
-      if (this.stopped || this.disconnecting) return;
+      if (this.stopped || this.disconnecting) return [];
       if (accounts.length > 0) {
+        this.emptyReconciles = 0;
         this.set({ accounts });
         this.followAccount(accounts[0]!);
-      } else if (this.options.lockOnEmptyReconcile) this.markLocked();
-    } catch {}
+        if (!this.metadataSynced) void this.refreshAddressMetadata(accounts[0]!);
+      } else {
+        this.emptyReconciles += 1;
+        if (this.options.lockOnEmptyReconcile) this.markLocked();
+      }
+      return accounts;
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * Read the live `xcp_getAddresses` report, gated on an active unlocked grant (`xcp_accounts`).
+   * Returns the cached live report when already synced for the current active account; returns
+   * null without calling `xcp_getAddresses` when disconnected, locked, or reload-required.
+   */
+  async refreshAddresses(options: { force?: boolean } = {}): Promise<Record<string, unknown> | null> {
+    const wallet = this.wallet;
+    if (
+      !wallet ||
+      this.stopped ||
+      this.disconnecting ||
+      this.reloadRequired ||
+      !this.state.address ||
+      this.state.readyState === "disconnected" ||
+      this.state.readyState === "not_installed" ||
+      this.state.readyState === "locked"
+    ) {
+      return null;
+    }
+    if (!options.force && this.metadataSynced) return this.state.addressReport;
+    const accounts = await this.reconcile();
+    if (accounts.length === 0 || this.stopped || this.disconnecting || this.reloadRequired) return null;
+    const active = accounts[0]!;
+    if (!options.force && this.metadataSynced && this.state.activeAddress === active) {
+      return this.state.addressReport;
+    }
+    await this.refreshAddressMetadata(active);
+    return this.state.activeAddress === active ? this.state.addressReport : null;
   }
 
   // ---- actions ----
@@ -769,8 +965,10 @@ export class WalletSession {
       }
       const addr = result.accounts[0]!;
       const freshGrant = this.state.accounts.length === 0 && !storageGet(WALLET_CONNECTED_STORAGE_KEY);
+      this.emptyReconciles = 0;
       this.set({ accounts: result.accounts });
-      const addresses = await wallet.getAddresses();
+      const report = await wallet.getAddressReport();
+      const addresses = report.addresses;
       const access = walletAddressAccess(addr, addresses, this.options.canSign ?? ANY_ADDRESS);
       const identity = access.identity ?? addr;
       // Verification informs the badge; it does not gate connecting.
@@ -779,9 +977,9 @@ export class WalletSession {
         (this.options.proofOnConnect ? await this.signConnectionProof(wallet, addr, identity) : null);
       const status = identityProof ? await this.checkProof(identityProof, identity) : "unverified";
       this.verifiedAddress = addr;
-      this.adopt(addr, identityProof, status);
-      // A re-approval can leave the active account unchanged, so adopt() did not refresh.
-      await this.refreshAddressMetadata(addr, addresses);
+      this.adopt(addr, identityProof, status, { fetchMetadata: false });
+      await this.refreshAddressMetadata(addr, report);
+      this.scheduleReconcile();
       this.options.events?.onConnected?.(identity);
       if (freshGrant) void this.settleAccount(result.accounts);
     } catch (e) {
@@ -853,7 +1051,8 @@ export class WalletSession {
         "Wallet account changed. Review the action with the selected account.",
       );
     }
-    const addresses = await wallet.getAddresses();
+    const report = await wallet.getAddressReport();
+    const addresses = report.addresses;
     assertCurrent();
     const access = walletAddressAccess(active, addresses, this.options.canSign ?? ANY_ADDRESS);
     if (
@@ -863,7 +1062,7 @@ export class WalletSession {
       access.legacySource !== this.state.legacySource ||
       access.pairedSegwitAddress !== this.state.addressAccess.pairedSegwitAddress
     ) {
-      if (addresses) await this.refreshAddressMetadata(active, addresses);
+      if (addresses) await this.refreshAddressMetadata(active, report);
       throw new WalletSdkError(
         "capability",
         "Wallet address access changed. Review the action before signing.",
@@ -882,9 +1081,11 @@ export class WalletSession {
     const proof = result ? connectionProofForIdentity(result, access.identity) : null;
     const proofStatus = proof ? await this.checkProof(proof, access.identity) : "unverified";
     assertCurrent();
+    this.emptyReconciles = 0;
     this.set({ accounts });
-    this.adopt(active, proof, proofStatus);
-    await this.refreshAddressMetadata(active, addresses);
+    this.adopt(active, proof, proofStatus, { fetchMetadata: false });
+    await this.refreshAddressMetadata(active, report);
+    this.scheduleReconcile();
     assertCurrent();
   }
 

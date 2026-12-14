@@ -189,10 +189,15 @@ describe("restore and reconcile", () => {
     session.stop();
   });
 
-  it("adopts a session another tab stored, and drops one another tab cleared", () => {
+  it("adopts a session another tab stored, and drops one another tab cleared", async () => {
     let onChange: ((value: string | null) => void) | null = null;
+    const wallet = fakeProvider((method) => {
+      if (method === "xcp_accounts") return [];
+      if (method === "xcp_getAddresses") throw Object.assign(new Error("Unauthorized"), { code: 4100 });
+      return connected()(method);
+    });
     const session = new WalletSession({
-      provider: fakeProvider(connected()).provider,
+      provider: wallet.provider,
       subscribeStorage: (_key, cb) => {
         onChange = cb;
         return () => {};
@@ -202,9 +207,153 @@ describe("restore and reconcile", () => {
     onChange!(ADDR);
     expect(session.getState().readyState).toBe("connected");
     expect(session.getState().address).toBe(ADDR);
+    await flush();
+    expect(wallet.calls).toEqual(["xcp_accounts"]);
     onChange!(null);
     expect(session.getState().readyState).toBe("disconnected");
     session.stop();
+  });
+
+  it("never calls xcp_getAddresses on restore when xcp_accounts is empty (revoked or locked)", async () => {
+    storage.setItem(WALLET_CONNECTED_STORAGE_KEY, ADDR);
+    let locked = true;
+    const rawReport = {
+      active: { address: ADDR, publicKey: PUBKEY, type: "p2wpkh" },
+      signing: {
+        psbt: {
+          supported: true,
+          sighashTypes: [1],
+          inputScope: "selected",
+          externalInputs: "any",
+          marketplaceDelivery: ["wallet-owned-detached"],
+          marketplaceIntents: ["invalidate_offers"],
+        },
+        psbtBatch: {
+          supported: true,
+          sighashTypes: [1],
+          inputScope: "selected",
+          maxRequests: 8,
+          maxListingRequests: 40,
+          marketplaceBundles: ["fund-policy-offer"],
+        },
+      },
+    };
+    const wallet = fakeProvider((method) => {
+      if (method === "xcp_accounts") return locked ? [] : [ADDR];
+      if (method === "xcp_getAddresses") {
+        if (locked) throw Object.assign(new Error("Unauthorized - not connected to wallet"), { code: 4100 });
+        return rawReport;
+      }
+      return connected()(method);
+    });
+    const session = new WalletSession({ provider: wallet.provider, lockOnEmptyReconcile: true });
+    session.start();
+    await flush();
+    expect(wallet.calls).toEqual(["xcp_accounts"]);
+    expect(session.getState()).toMatchObject({
+      readyState: "locked",
+      address: ADDR,
+      addressMetadataSynced: false,
+      addressReport: null,
+      signingCapabilities: null,
+    });
+    await expect(session.refreshAddresses()).resolves.toBeNull();
+    expect(wallet.calls).toEqual(["xcp_accounts"]);
+
+    // Unlocking triggers exactly one live xcp_getAddresses and populates capabilities + raw report.
+    locked = false;
+    wallet.emit("accountsChanged", [ADDR]);
+    await flush();
+    expect(wallet.calls.filter((c) => c === "xcp_getAddresses")).toHaveLength(1);
+    expect(session.getState()).toMatchObject({
+      readyState: "connected",
+      publicKey: PUBKEY,
+      addressMetadataSynced: true,
+      addressReport: rawReport,
+    });
+    expect(session.getState().signingCapabilities?.psbtBatch.maxListingRequests).toBe(40);
+    await expect(session.refreshAddresses()).resolves.toEqual(rawReport);
+    expect(wallet.calls.filter((c) => c === "xcp_getAddresses")).toHaveLength(1);
+    session.stop();
+  });
+
+  it("probes xcp_accounts before xcp_getAddresses on unlocked restore, and connects with one xcp_getAddresses", async () => {
+    storage.setItem(WALLET_CONNECTED_STORAGE_KEY, ADDR);
+    const restoreWallet = fakeProvider(connected());
+    const restored = new WalletSession({ provider: restoreWallet.provider });
+    restored.start();
+    await flush();
+    expect(restoreWallet.calls[0]).toBe("xcp_accounts");
+    expect(restoreWallet.calls.filter((c) => c === "xcp_getAddresses")).toHaveLength(1);
+    expect(restored.getState()).toMatchObject({
+      addressMetadataSynced: true,
+      publicKey: PUBKEY,
+      addressReport: { active: { address: ADDR, publicKey: PUBKEY, type: "p2wpkh" } },
+    });
+    restored.stop();
+
+    storage.removeItem(WALLET_CONNECTED_STORAGE_KEY);
+    const connectWallet = fakeProvider(connected());
+    const fresh = new WalletSession({ provider: connectWallet.provider });
+    fresh.start();
+    await fresh.connect();
+    await flush();
+    expect(connectWallet.calls.filter((c) => c === "xcp_getAddresses")).toHaveLength(1);
+    expect(fresh.getState().addressMetadataSynced).toBe(true);
+    fresh.stop();
+  });
+
+  it("reconciles at 60s by default, backs off on empty replies up to 5m, and reconciles on tab visibility", async () => {
+    vi.useFakeTimers();
+    try {
+      storage.setItem(WALLET_CONNECTED_STORAGE_KEY, ADDR);
+      let onVisible: (() => void) | null = null;
+      const wallet = fakeProvider((method) => {
+        if (method === "xcp_accounts") return [];
+        return connected()(method);
+      });
+      const session = new WalletSession({
+        provider: wallet.provider,
+        subscribeVisible: (cb) => {
+          onVisible = cb;
+          return () => {};
+        },
+      });
+      session.start();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(wallet.calls).toEqual(["xcp_accounts"]);
+
+      // Initial empty reply sets emptyReconciles=1, but first scheduled timer fired at 60s (scheduled before first empty resolved).
+      await vi.advanceTimersByTimeAsync(59_000);
+      expect(wallet.calls).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(wallet.calls).toHaveLength(2);
+
+      // Now emptyReconciles=2 -> next timer is 240s (60s * 2^2). Nothing at 120s.
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(wallet.calls).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(wallet.calls).toHaveLength(3);
+
+      // Now emptyReconciles=3 -> capped at 300s (5 min).
+      await vi.advanceTimersByTimeAsync(299_000);
+      expect(wallet.calls).toHaveLength(3);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(wallet.calls).toHaveLength(4);
+
+      // Becoming visible after >5s reconciles immediately and resets backoff to 60s; rapid repeat is throttled.
+      await vi.advanceTimersByTimeAsync(6_000);
+      onVisible!();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(wallet.calls).toHaveLength(5);
+      onVisible!();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(wallet.calls).toHaveLength(5);
+
+      session.stop();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
