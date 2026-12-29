@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- `signComposedTransaction(signer, source, { hex, psbt })` signs one Core compose result without
+  broadcasting it, with the raw-then-PSBT fallback `composeAndBroadcast` already had. For sites
+  that must check something between signing and broadcasting.
+
 ## 0.7.0 (2026-12-14)
 
 Session reconciliation and `xcp_getAddresses` gating:

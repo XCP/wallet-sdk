@@ -179,6 +179,7 @@ export {
   type WalletSessionState,
 } from "@/session";
 export {
+  type ComposedTransaction,
   type ComposeOptions,
   type ComposeParams,
   type ComposePhase,
@@ -189,7 +190,9 @@ export {
   composeFromUtxoAndBroadcast,
   describeComposeError,
   type Quantity,
+  signComposedTransaction,
   sourcePublicKey,
+  type TransactionSigner,
 } from "@/transaction/compose";
 export {
   msSinceLastSpend,
