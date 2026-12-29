@@ -4,9 +4,9 @@ import { Address, OutScript, p2tr, p2wpkh, Transaction } from "@scure/btc-signer
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createCasaTookanProvider } from "@/casatookan/provider";
 import { configureWalletSdk } from "@/config";
-import { WalletSdkError } from "@/errors";
+import { fromWalletError, WalletSdkError } from "@/errors";
 import { XcpWallet } from "@/provider/wallet";
-import { type ComposeSigner, composeAndBroadcast } from "@/transaction/compose";
+import { type ComposeSigner, composeAndBroadcast, signComposedTransaction } from "@/transaction/compose";
 
 /**
  * The PSBT path, as Core actually serves it: `psbt` is base64 from bitcoind's
@@ -240,6 +240,59 @@ describe("compose PSBT path", () => {
     const sent = Transaction.fromRaw(hex.decode(broadcast[0]!), { allowUnknownInputs: true });
     expect(hex.encode(sent.getInput(0).txid!)).toBe(PARENT_TXID);
     expect(sent.getInput(0).finalScriptWitness?.length).toBe(2);
+  });
+
+  describe("signComposedTransaction", () => {
+    const refuse = (code: number) => async () => {
+      throw fromWalletError(Object.assign(new Error("signs PSBTs only"), { code }));
+    };
+
+    it("signs through the PSBT path when the wallet answers 4200, and broadcasts nothing", async () => {
+      const urls = stubNode(coreCompose());
+      const { rawtransaction, psbt } = coreCompose();
+      const signPsbt = vi.fn(async (p: string) => walletSign(p));
+      const signed = await signComposedTransaction(
+        { address: ADDR, signTransaction: refuse(4200), signPsbt },
+        ADDR,
+        { hex: rawtransaction, psbt },
+      );
+      expect(signPsbt).toHaveBeenCalledWith(expect.any(String), { [ADDR]: [0] }, [1]);
+      expect(Transaction.fromRaw(hex.decode(signed)).getInput(0).finalScriptWitness).toHaveLength(2);
+      expect(urls.every((url) => url.includes("/bitcoin/transactions/"))).toBe(true);
+    });
+
+    it("does not ask again after a rejection", async () => {
+      const { rawtransaction, psbt } = coreCompose();
+      const signPsbt = vi.fn();
+      const signer = { address: ADDR, signTransaction: refuse(4001), signPsbt };
+      await expect(
+        signComposedTransaction(signer, ADDR, { hex: rawtransaction, psbt }),
+      ).rejects.toMatchObject({
+        code: "user_rejected",
+      });
+      expect(signPsbt).not.toHaveBeenCalled();
+    });
+
+    it("refuses a different signed transaction, a changed address and a missing PSBT", async () => {
+      const { rawtransaction, psbt } = coreCompose();
+      const other = new Transaction({ allowUnknownInputs: true });
+      other.addInput({ txid: hex.decode(PARENT_TXID), index: 0 });
+      other.addOutputAddress(ADDR, 8_000n);
+      const composed = { hex: rawtransaction, psbt };
+      const signs = { address: ADDR, signTransaction: async () => hex.encode(other.unsignedTx) };
+      await expect(signComposedTransaction(signs, ADDR, composed)).rejects.toMatchObject({
+        code: "transaction_mismatch",
+      });
+      await expect(
+        signComposedTransaction({ ...signs, address: null }, ADDR, composed),
+      ).rejects.toMatchObject({
+        code: "invalid_argument",
+      });
+      const psbtOnly = { address: ADDR, signTransaction: refuse(4200), signPsbt: vi.fn() };
+      await expect(signComposedTransaction(psbtOnly, ADDR, { hex: rawtransaction })).rejects.toMatchObject({
+        code: "invalid_response",
+      });
+    });
   });
 
   it("fails clearly when the signer has no PSBT path either", async () => {

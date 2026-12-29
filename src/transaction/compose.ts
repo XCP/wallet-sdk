@@ -32,7 +32,7 @@ export interface ComposeSigner {
   publicKey: string | null;
   connectionProof: ConnectionProof | null;
   signTransaction(hex: string): Promise<string>;
-  /** Used when `signTransaction` answers `unsupported_method` (Horizon). */
+  /** Used when `signTransaction` answers `unsupported_method` (Horizon, or a Trezor in XCP Wallet). */
   signPsbt?(hex: string, signInputs?: Record<string, number[]>, sighashTypes?: number[]): Promise<string>;
   broadcastTransaction(hex: string): Promise<string>;
 }
@@ -44,9 +44,16 @@ export interface ComposeOptions {
   onPhase?: (phase: ComposePhase) => void;
 }
 
-interface Unsigned {
+/** What signing needs of a wallet: raw transactions, PSBTs, or both. */
+export type TransactionSigner = Pick<ComposeSigner, "address" | "signTransaction" | "signPsbt">;
+
+/** One Core compose result: `rawtransaction`, and `psbt` when Core returned it. */
+export interface ComposedTransaction {
   hex: string;
-  psbt: string | null;
+  psbt?: string | null;
+}
+
+interface Unsigned extends ComposedTransaction {
   inputs: TxInput[];
 }
 
@@ -256,7 +263,11 @@ async function withPrevouts(tx: Transaction): Promise<void> {
 const isTaprootAddress = (address: string) => /^(bc1p|tb1p|bcrt1p)/i.test(address);
 
 /** Sign every input as `address` through the PSBT path, then finalize and extract the raw transaction. */
-async function signViaPsbt(signer: ComposeSigner, address: string, unsigned: Unsigned): Promise<string> {
+async function signViaPsbt(
+  signer: TransactionSigner,
+  address: string,
+  unsigned: ComposedTransaction,
+): Promise<string> {
   if (!signer.signPsbt)
     throw new WalletSdkError("unsupported_method", "Wallet cannot sign raw transactions or PSBTs");
   if (!unsigned.psbt) throw new WalletSdkError("invalid_response", "Compose response did not include a PSBT");
@@ -282,6 +293,30 @@ async function signViaPsbt(signer: ComposeSigner, address: string, unsigned: Uns
   return hexCodec.encode(result.extract());
 }
 
+/**
+ * Sign a transaction Core composed for `source`, without broadcasting it, and return the signed
+ * raw hex. A wallet that answers raw signing with `unsupported_method` gets the PSBT form instead.
+ * For a site that must check something between signing and broadcasting; otherwise use
+ * `composeAndBroadcast`. The signed transaction is refused if it is not the composed one.
+ */
+export async function signComposedTransaction(
+  signer: TransactionSigner,
+  source: string,
+  composed: ComposedTransaction,
+): Promise<string> {
+  if (signer.address !== source)
+    throw new WalletSdkError("invalid_argument", "Wallet address changed before signing");
+  let signedHex: string;
+  try {
+    signedHex = await signer.signTransaction(composed.hex);
+  } catch (e) {
+    if (!isWalletSdkError(e, "unsupported_method")) throw e;
+    signedHex = await signViaPsbt(signer, source, composed);
+  }
+  assertSameTransaction(readRawTransaction(composed.hex), readRawTransaction(signedHex));
+  return signedHex;
+}
+
 function requireAddress(signer: ComposeSigner): string {
   if (!signer.address) throw new WalletSdkError("wallet_missing", "Wallet not connected");
   if (!BTC_ADDRESS_REGEX.test(signer.address))
@@ -303,17 +338,7 @@ async function run(
     const { inputs } = unsigned;
 
     options.onPhase?.("signing");
-    if (signer.address !== source)
-      throw new WalletSdkError("invalid_argument", "Wallet address changed before signing");
-    let signedHex: string;
-    try {
-      signedHex = await signer.signTransaction(unsigned.hex);
-    } catch (e) {
-      if (!isWalletSdkError(e, "unsupported_method")) throw e;
-      signedHex = await signViaPsbt(signer, source, unsigned);
-    }
-
-    assertSameTransaction(readRawTransaction(unsigned.hex), readRawTransaction(signedHex));
+    const signedHex = await signComposedTransaction(signer, source, unsigned);
     if (signer.address !== source)
       throw new WalletSdkError("invalid_argument", "Wallet address changed before broadcast");
     options.onPhase?.("broadcasting");
