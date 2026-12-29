@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.8.0 (2026-12-29)
 
 - `signComposedTransaction(signer, source, { hex, psbt })` signs one Core compose result without
   broadcasting it, with the raw-then-PSBT fallback `composeAndBroadcast` already had. For sites
